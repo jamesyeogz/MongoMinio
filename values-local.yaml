@@ -1,0 +1,344 @@
+######################################################################################################
+## Sample Values Files on what is minimally required to be configured when using this chart
+##
+######################################################################################################
+
+## Set Variables via Yaml Anchors
+custom:
+  appId: &appId "ts" # Set your app Id value (o11y.otel/app-id = '', to identify app)
+  tenantId: &tenantId "test" # Set your Tenant Id value (o11y.otel/tenant-id = '')
+  k8sCluster: &k8sCluster "test-cluster" # Set your k8s cluster value (o11y.otel/source = '')
+  kafkaBrokers: &kafka_brokers
+    - kafka-broker-1:9093
+    - kafka-broker-2:9093
+
+## Global Configurations
+##
+global:
+  imageRegistry: &imageRegistry "ghcr.io" # Set to internal registry
+nameOverride: ""
+fullnameOverride: ""
+
+## Create Service Account
+##
+serviceAccounts:
+  ## Service Account for OpenTelemetryCollector (managed by OpenTelemetry Operator) with predefined cluster roles
+  collector:
+    create: true
+    name: "otelcol-service-account"
+  ## Service Account for OpenTelemetry Target Allocator with predefined cluster roles
+  targetAllocator:
+    create: true
+    name: "otelcol-target-allocator"
+
+## Creates a configmap in same namespace as chart release
+##
+otelConfigs:
+  create: true
+  name: "otelcol-configs"
+  data:
+    KAFKA_LOGS_TOPIC: "internal.pdt_prod.logs"
+    KAFKA_METRICS_TOPIC: "internal.pdt_prod.metrics"
+    KAFKA_TRACES_TOPIC: "internal.pdt_prod.traces"
+    KAFKA_KERBEROS_REALM: "internal.com"
+
+## Deploy configmap in same namespace as chart release (Mountable Files)
+##
+otelFileConfigs:
+  create: true
+  name: "otelcol-files"
+  data:
+    ca.crt: |
+      -----BEGIN CERTIFICATE-----
+      MIID...
+      -----END CERTIFICATE-----
+    krb5.conf: |
+      [libdefaults]
+      default_realm = EXAMPLE.COM
+
+## Deploy secrets in same namespace as chart release
+##
+otelSecrets:
+  create: true
+  name: "otelcol-secrets"
+  data:
+    # Ignore this if you are not using MongoDB
+    KAFKA_USERNAME: ""
+    KAFKA_PASSWORD: ""
+    MONGODB_USERNAME: "bW9uaXRvcmluZw=="
+    MONGODB_PASSWORD: "bW9uaXRvcmluZzEyMw=="
+
+## List of Presets applied in same namespace as chart release
+##
+presets:
+  ## Auto Instrumentation (Require OpenTelemetry Operator)
+  instrumentation:
+    create: false
+    name: "default-instrumentation"
+    exporter: "http://otelcol-t2-collector.o11y-otel.svc.cluster.local:4318"
+
+## Prometheus Operator CRDs (eg. Service Monitor, Pod Monitor, etc...)
+##
+prometheusoperatorcrds:
+  enabled: true
+
+## Opentelemetry Operator
+## To change all image repository...
+##
+opentelemetryoperator:
+  enabled: true
+  replicaCount: 1
+  additionalLabels:
+    o11y.otel/source: *k8sCluster # Yaml Anchor (Edit above)
+  manager:
+    image:
+      repository: "ghcr.io/open-telemetry/opentelemetry-operator/opentelemetry-operator"
+    collectorImage:
+      repository: "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib"
+    targetAllocatorImage:
+      repository: "ghcr.io/open-telemetry/opentelemetry-operator/target-allocator"
+    autoInstrumentationImage:
+      java:
+        repository: "ghcr.io/open-telemetry/opentelemetry-operator/autoinstrumentation-java"
+      nodejs:
+        repository: "ghcr.io/open-telemetry/opentelemetry-operator/autoinstrumentation-nodejs"
+      python:
+        repository: "ghcr.io/open-telemetry/opentelemetry-operator/autoinstrumentation-python"
+  kubeRBACProxy:
+    image:
+      repository: "quay.io/brancz/kube-rbac-proxy"
+  testFramework:
+    image:
+      repository: "busybox"
+
+## Kube State Metrics
+##
+kubestatemetrics:
+  enabled: false
+  # Labels are added for otelCollectorT1ClusterMetrics to associate kube-state-metrics with k8s cluster
+  customLabels:
+    o11y.otel/source: *k8sCluster # Yaml Anchor (Edit above)
+
+## Tier 1 OpenTelemetry Collector (Daemonset)
+## Collects Node Level - Kubelet Metrics & Container Logs
+##
+otelcolt1daemonset:
+  enabled: false
+  fullnameOverride: "otelcol-t1-daemonset"
+  presets:
+    logsCollection:
+      enabled: true # Set to 'false' if logs collection is not required (remove receiver below)
+  config:
+    processors:
+      # For labelling Cadvisor metrics & kubeletstats
+      resource/add_otel_labels:
+        attributes:
+          - action: upsert
+            key: o11y.otel/source
+            value: *k8sCluster # Yaml Anchor
+      filter/drop_otelcol_logs:
+        error_mode: ignore
+        logs:
+          log_record:
+            # drops data collected from o11y-otel namespace
+            - 'IsMatch(resource.attributes["k8s.namespace.name"], "o11y-otel") == true'
+    exporters:
+      debug:
+        verbosity: normal
+      otlphttp/otel_collector_tier2:
+        endpoint: http://otelcol-t2-collector.o11y-otel.svc.cluster.local:4318 # should match namespace above
+    service:
+      pipelines:
+        # note(1): filelog & k8sattributes is added by preset
+        # note(2): kubeletstats is added by preset with additional config
+        # note(3): prometheus/cadvisor_metrics referenced from opentelemetry-kube-stack helm chart
+        logs:
+          receivers: [filelog]
+          processors: [k8sattributes, filter/drop_otelcol_logs, memory_limiter, batch/logs]
+          exporters: [debug, otlphttp/otel_collector_tier2]
+        metrics:
+          receivers: [kubeletstats]
+          processors: [k8sattributes, resource/add_otel_labels, memory_limiter, batch/metrics]
+          exporters: [debug, otlphttp/otel_collector_tier2]
+        metrics/prometheus:
+          receivers: [prometheus/cadvisor_metrics]
+          processors: [resource/add_otel_labels, memory_limiter, batch/metrics]
+          exporters: [debug, otlphttp/otel_collector_tier2]
+
+## Tier 1 OpenTelemetry Collector (Deployment)
+## Collects K8s Cluster Metrics
+##
+otelcolt1clustermetrics:
+  enabled: false
+  fullnameOverride: "otelcol-t1-cluster-metrics"
+  config:
+    receivers:
+      k8s_cluster:
+        metrics:
+          k8s.node.condition: # The condition of a particular node (eg. cpu/memory)
+            enabled: true
+      prometheus/kube_state_metrics:
+        config:
+          scrape_configs:
+            - job_name: kube-state-metrics
+              scrape_interval: 30s
+              static_configs:
+                - targets:
+                    - kube-state-metrics.o11y-otel.svc.cluster.local:8080 # should match namespace above
+    processors:
+      # For labelling kube-state metrics & k8s_cluster metrics
+      resource/add_otel_labels:
+        attributes:
+          - action: upsert
+            key: o11y.otel/source
+            value: *k8sCluster # Yaml Anchor
+    exporters:
+      debug:
+        verbosity: normal
+      otlphttp/otel_collector_tier2:
+        endpoint: http://otelcol-t2-collector.o11y-otel.svc.cluster.local:4318 # should match namespace above
+    service:
+      pipelines:
+        # note(1): k8sattributes is added by preset
+        # note(2): k8s_cluster is added by preset with additional config
+        metrics:
+          receivers: [k8s_cluster, prometheus/kube_state_metrics]
+          processors: [k8sattributes, resource/add_otel_labels, memory_limiter, batch/metrics]
+          exporters: [debug, otlphttp/otel_collector_tier2]
+
+## @section OpenTelemetry Collectors
+## Flexible way to deploy multiple OpenTelemetryCollector CRD managed by OpenTelemetry Operator
+##
+opentelemetryCollectors:
+  ## @section Tier 2 OpenTelemetry Collector
+  ## integration point between k8s cluster and Kafka
+  ##
+  otelcolt2router:
+    create: true
+    name: "otelcol-t2"
+    replicas: 1
+    config:
+      exporters:
+        kafka:
+          brokers: *kafka_brokers # YAML Anchor
+          logs:
+            topic: "${KAFKA_LOGS_TOPIC}"
+          metrics:
+            topic: "${KAFKA_METRICS_TOPIC}"
+          traces:
+            topic: "${KAFKA_TRACES_TOPIC}"
+        prometheusremotewrite:
+          endpoint: "http://192.168.31.40:9009/api/v1/push"
+          headers:
+            X-Scope-OrgID: "tenant-1"   # Mimir requires a tenant header (can be anything for single-tenant)
+          timeout: 30s
+          retry_on_failure:
+            enabled: true
+            initial_interval: 5s
+            max_interval: 30s
+            max_elapsed_time: 300s
+
+
+      service:
+        pipelines:
+          # Metrics Pipeline
+          metrics:
+            receivers: [otlp]
+            processors: [memory_limiter]
+            exporters: [prometheusremotewrite]
+  otelcoldatabase:
+    create: true
+    name: "otelcol-database"
+    mode: deployment
+    replicas: 1
+    envFrom:
+      - secretRef:
+          name: otelcol-secrets
+    config:
+      receivers:
+        prometheus/minio:
+          config:
+            scrape_configs:
+              - job_name: 'minio-job'
+                scrape_interval: 5s
+                metrics_path: '/minio/v2/metrics/cluster'
+                params:
+                  format: [ 'prometheus' ]
+                scheme: 'http'
+                tls_config:
+                  insecure_skip_verify: true
+                static_configs:
+                  # Define list of your servers here
+                  - targets: [ 'minio-service.minio.svc.cluster.local:9000' ]
+        mongodb:
+          hosts:
+            - endpoint: mongodb.mongodb.svc.cluster.local:27017
+          username: "${MONGODB_USERNAME}"
+          password: "${MONGODB_PASSWORD}"
+          collection_interval: 30s
+          initial_delay: 30s
+          tls:
+            insecure: true
+            insecure_skip_verify: true
+        # prometheus/mongodb_exporter:
+        #   config:
+        #     scrape_configs:
+        #       - job_name: mongodb
+        #         scrape_interval: 30s
+        #         static_configs:
+        #           - targets:
+        #               - mongodb-primary:9216  # MongoDB exporter port
+        #               - mongodb-secondary:9216
+        #               - mongodb-tertiary:9216
+      processors:
+        batch/metrics: {}
+        memory_limiter:
+          limit_mib: 4000
+          spike_limit_mib: 500
+          check_interval: 5s
+      exporters:
+        debug:
+          verbosity: normal
+        otlphttp/otel_collector_tier2:
+          endpoint: http://otelcol-t2-collector.o11y-otel.svc.cluster.local:4318 # should match namespace above
+
+      service:
+        pipelines:
+          metrics:
+            receivers: [prometheus/minio, mongodb]
+            processors: [memory_limiter, batch/metrics]
+            exporters: [otlphttp/otel_collector_tier2]
+
+## @section Service Monitors
+## Flexible way to include service monitors
+##
+serviceMonitors:
+  []
+  # - name: my-service-monitor
+  #   labels:
+  #     app: my-app
+  #   selector:
+  #     matchLabels:
+  #       app: my-app
+  #   namespaceSelector:
+  #     matchNames:
+  #       - default
+  #   endpoints:
+  #     - port: http
+
+## @section Pod Monitors
+## Flexible way to include pod monitors
+##
+podMonitors:
+  []
+  # - name: my-pod-monitor'
+  #   labels:
+  #     app: my-app
+  #   selector:
+  #     matchLabels:
+  #       app: my-app
+  #   namespaceSelector:
+  #     matchNames:
+  #       - default
+  #   podMetricsEndpoints:
+  #     - port: http

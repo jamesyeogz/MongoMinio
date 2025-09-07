@@ -1,0 +1,22 @@
+version: "3.10"
+
+services:
+  mimir:
+    image: grafana/mimir:latest
+    container_name: mimir
+    command: ["-config.expand-env=true", "-config.file=/etc/mimir/mimir.yaml"]
+    volumes:
+      - ./mimir-config.yaml:/etc/mimir/mimir.yaml
+    ports:
+      - "9009:9009"   # HTTP API & metrics
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    depends_on:
+      - mimir
+    ports:
+      - "3000:3000"   # Grafana UI
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
